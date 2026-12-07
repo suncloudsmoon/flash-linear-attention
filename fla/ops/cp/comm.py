@@ -61,15 +61,44 @@ def all_reduce_sum(
     return inp, handle
 
 
+def _p2p_shift(
+    send_tensor: torch.Tensor,
+    group: ProcessGroup,
+    recv_from_prev: bool,
+) -> torch.Tensor:
+    """Shift a boundary tensor by one neighbor along the process group via P2P."""
+    world_size = dist.get_world_size(group)
+    if world_size == 1:
+        return torch.zeros_like(send_tensor)
+
+    rank = dist.get_rank(group)
+    send_buf = send_tensor.contiguous()
+    if recv_from_prev:
+        send_peer = rank + 1 if rank < world_size - 1 else None
+        recv_peer = rank - 1 if rank > 0 else None
+    else:
+        send_peer = rank - 1 if rank > 0 else None
+        recv_peer = rank + 1 if rank < world_size - 1 else None
+
+    recv_buf = torch.empty_like(send_buf) if recv_peer is not None else torch.zeros_like(send_buf)
+    ops = []
+    if send_peer is not None:
+        ops.append(dist.P2POp(dist.isend, send_buf, dist.get_global_rank(group, send_peer), group=group))
+    if recv_peer is not None:
+        ops.append(dist.P2POp(dist.irecv, recv_buf, dist.get_global_rank(group, recv_peer), group=group))
+    if ops:
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+    return recv_buf
+
+
 def send_recv_fwd(
     send_tensor: torch.Tensor,
     group: ProcessGroup,
-    recv_from_prev: bool = True
+    recv_from_prev: bool = True,
 ) -> torch.Tensor:
     """
     Forward pass communication: send tensor to next rank, receive from previous rank.
-
-    Uses all_gather for simplicity and to ensure all ranks participate.
 
     Args:
         send_tensor: Tensor to send (e.g., tails for conv1d)
@@ -79,35 +108,16 @@ def send_recv_fwd(
     Returns:
         Received tensor from the specified rank (zeros if no valid source)
     """
-    rank = dist.get_rank(group)
-    world_size = dist.get_world_size(group)
-
-    # All-gather to ensure all ranks participate
-    gathered, _ = all_gather_into_tensor(send_tensor, group=group, async_op=False)
-
-    if recv_from_prev:
-        # Receive from previous rank
-        if rank == 0:
-            return torch.zeros_like(send_tensor)
-        else:
-            return gathered[rank - 1].clone()
-    else:
-        # Receive from next rank
-        if rank == world_size - 1:
-            return torch.zeros_like(send_tensor)
-        else:
-            return gathered[rank + 1].clone()
+    return _p2p_shift(send_tensor, group, recv_from_prev=recv_from_prev)
 
 
 def send_recv_bwd(
     send_tensor: torch.Tensor,
     group: ProcessGroup,
-    recv_from_next: bool = True
+    recv_from_next: bool = True,
 ) -> torch.Tensor:
     """
     Backward pass communication: send gradient to previous rank, receive from next rank.
-
-    Uses all_gather for simplicity and to ensure all ranks participate.
 
     Args:
         send_tensor: Gradient tensor to send
@@ -117,24 +127,7 @@ def send_recv_bwd(
     Returns:
         Received gradient tensor from the specified rank (zeros if no valid source)
     """
-    rank = dist.get_rank(group)
-    world_size = dist.get_world_size(group)
-
-    # All-gather to ensure all ranks participate
-    gathered, _ = all_gather_into_tensor(send_tensor, group=group, async_op=False)
-
-    if recv_from_next:
-        # Receive from next rank
-        if rank == world_size - 1:
-            return torch.zeros_like(send_tensor)
-        else:
-            return gathered[rank + 1].clone()
-    else:
-        # Receive from previous rank
-        if rank == 0:
-            return torch.zeros_like(send_tensor)
-        else:
-            return gathered[rank - 1].clone()
+    return _p2p_shift(send_tensor, group, recv_from_prev=not recv_from_next)
 
 
 # ============ Convenience aliases for conv1d CP ============
@@ -167,3 +160,65 @@ def conv_cp_send_recv_bwd(d_initial_state: torch.Tensor, group: ProcessGroup) ->
         recv_grad: Same shape - gradient from next rank (zeros for last rank)
     """
     return send_recv_bwd(d_initial_state, group, recv_from_next=True)
+
+
+def conv_cp_zigzag_send_recv_fwd(
+    front_tail: torch.Tensor,
+    back_tail: torch.Tensor,
+    group: ProcessGroup,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange zigzag conv1d boundary tails with adjacent chain neighbors via P2P.
+
+    Rank r holds chain slots r (front) and 2W-1-r (back): front shifts right (r -> r+1),
+    back shifts left (r -> r-1), and rank W-1 copies its front tail locally into its back head.
+    """
+    world_size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    front_tail = front_tail.contiguous()
+    back_tail = back_tail.contiguous()
+
+    front_head = torch.empty_like(front_tail) if rank > 0 else torch.zeros_like(front_tail)
+    back_head = front_tail.clone() if rank == world_size - 1 else torch.empty_like(back_tail)
+
+    ops = []
+    if rank < world_size - 1:
+        next_global = dist.get_global_rank(group, rank + 1)
+        ops.append(dist.P2POp(dist.isend, front_tail, next_global, group=group))
+        ops.append(dist.P2POp(dist.irecv, back_head, next_global, group=group))
+    if rank > 0:
+        prev_global = dist.get_global_rank(group, rank - 1)
+        ops.append(dist.P2POp(dist.isend, back_tail, prev_global, group=group))
+        ops.append(dist.P2POp(dist.irecv, front_head, prev_global, group=group))
+    if ops:
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+    return front_head, back_head
+
+
+def conv_cp_zigzag_send_recv_bwd(
+    d_front_head: torch.Tensor,
+    d_back_head: torch.Tensor,
+    group: ProcessGroup,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exchange zigzag conv1d initial-state gradients back to the sending chain neighbors via P2P."""
+    world_size = dist.get_world_size(group)
+    rank = dist.get_rank(group)
+    d_front_head = d_front_head.contiguous()
+    d_back_head = d_back_head.contiguous()
+
+    d_front_tail = d_back_head.clone() if rank == world_size - 1 else torch.empty_like(d_front_head)
+    d_back_tail = torch.empty_like(d_back_head) if rank > 0 else torch.zeros_like(d_back_head)
+
+    ops = []
+    if rank < world_size - 1:
+        next_global = dist.get_global_rank(group, rank + 1)
+        ops.append(dist.P2POp(dist.isend, d_back_head, next_global, group=group))
+        ops.append(dist.P2POp(dist.irecv, d_front_tail, next_global, group=group))
+    if rank > 0:
+        prev_global = dist.get_global_rank(group, rank - 1)
+        ops.append(dist.P2POp(dist.isend, d_front_head, prev_global, group=group))
+        ops.append(dist.P2POp(dist.irecv, d_back_tail, prev_global, group=group))
+    if ops:
+        for req in dist.batch_isend_irecv(ops):
+            req.wait()
+    return d_front_tail, d_back_tail

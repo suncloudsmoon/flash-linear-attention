@@ -12,6 +12,8 @@ from .comm import (
     all_reduce_sum,
     conv_cp_send_recv_bwd,
     conv_cp_send_recv_fwd,
+    conv_cp_zigzag_send_recv_bwd,
+    conv_cp_zigzag_send_recv_fwd,
     send_recv_bwd,
     send_recv_fwd,
 )
@@ -27,6 +29,8 @@ __all__ = [
     "build_cp_context",
     "conv_cp_send_recv_bwd",
     "conv_cp_send_recv_fwd",
+    "conv_cp_zigzag_send_recv_bwd",
+    "conv_cp_zigzag_send_recv_fwd",
     "send_recv_bwd",
     "send_recv_fwd",
 ]

@@ -15,7 +15,14 @@ import torch.distributed as dist
 
 from fla.modules.causal_conv1d import causal_conv1d
 from fla.modules.causal_conv1d.backends.cuda import ops
-from fla.ops.cp import FLACPContext, build_cp_context
+from fla.ops.cp import (
+    FLACPContext,
+    build_cp_context,
+    conv_cp_zigzag_send_recv_bwd,
+    conv_cp_zigzag_send_recv_fwd,
+    send_recv_bwd,
+    send_recv_fwd,
+)
 from fla.utils import IS_NVIDIA, assert_close, device, device_torch_lib
 from tests.cp.utils import gather_global, shard_tensor
 
@@ -251,3 +258,83 @@ def test_causal_conv1d_cuda_invalid(monkeypatch: pytest.MonkeyPatch, case: str, 
             backend='cuda',
             cp_context=cp_context,
         )
+
+
+def _run_subgroup_p2p(rank: int, world_size: int) -> None:
+    assert world_size == 4
+    # split into two 2-rank CP subgroups so subgroup [2, 3] has local ranks != global ranks
+    sub0 = dist.new_group([0, 1])
+    sub1 = dist.new_group([2, 3])
+    group = sub0 if rank < 2 else sub1
+    local_rank = dist.get_rank(group)
+    sub_size = dist.get_world_size(group)
+    base = 0 if rank < 2 else 2
+
+    val = torch.full((3, 8), float(rank + 1), device=device, dtype=torch.float32)
+    recv_prev = send_recv_fwd(val, group=group, recv_from_prev=True)
+    recv_next = send_recv_bwd(val, group=group, recv_from_next=True)
+    expected_prev = torch.zeros_like(val) if local_rank == 0 else torch.full_like(val, float(base + local_rank))
+    expected_next = (
+        torch.zeros_like(val) if local_rank == sub_size - 1 else torch.full_like(val, float(base + local_rank + 2))
+    )
+    assert torch.equal(recv_prev, expected_prev)
+    assert torch.equal(recv_next, expected_next)
+
+    # verify zigzag P2P fwd/bwd on non-WORLD subgroup
+    front = torch.full((3, 8), float(10 * rank + 1), device=device, dtype=torch.float32)
+    back = torch.full((3, 8), float(10 * rank + 2), device=device, dtype=torch.float32)
+    f_head, b_head = conv_cp_zigzag_send_recv_fwd(front, back, group=group)
+    if local_rank == 0:
+        assert torch.equal(f_head, torch.zeros_like(front))
+        assert torch.equal(b_head, torch.full_like(back, float(10 * (base + 1) + 2)))
+    else:
+        assert torch.equal(f_head, torch.full_like(front, float(10 * base + 1)))
+        assert torch.equal(b_head, front)
+
+    df_tail, db_tail = conv_cp_zigzag_send_recv_bwd(front, back, group=group)
+    if local_rank == 0:
+        assert torch.equal(df_tail, torch.full_like(front, float(10 * (base + 1) + 1)))
+        assert torch.equal(db_tail, torch.zeros_like(back))
+    else:
+        assert torch.equal(df_tail, back)
+        assert torch.equal(db_tail, torch.full_like(back, float(10 * base + 2)))
+
+    # verify end-to-end causal_conv1d on both contiguous and zigzag layouts over subgroup [2, 3]
+    for layout in ('contiguous', 'zigzag'):
+        torch.manual_seed(123)
+        T, D, W = 256, 32, 4
+        x = torch.randn(1, T, D, device=device, dtype=torch.float32)
+        dy = torch.randn(1, T, D, device=device, dtype=torch.float32)
+        weight = torch.randn(D, W, device=device, dtype=torch.float32)
+        cu_cpu = torch.tensor([0, 90, 180, 256], dtype=torch.int32)
+        cu = cu_cpu.to(device)
+
+        x_ref = x.clone().requires_grad_()
+        w_ref = weight.clone().requires_grad_()
+        y_ref, _ = causal_conv1d(
+            x=x_ref,
+            weight=w_ref,
+            activation='swish',
+            backend='triton',
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu_cpu,
+        )
+        y_ref.backward(dy)
+
+        cp_ctx = build_cp_context(cu, group=group, conv1d_kernel_size=W, cu_seqlens_cpu=cu_cpu, layout=layout)
+        x_local = shard_tensor(x, rank=local_rank, world_size=sub_size, layout=layout).clone().requires_grad_()
+        w_local = weight.clone().requires_grad_()
+        dy_local = shard_tensor(dy, rank=local_rank, world_size=sub_size, layout=layout).clone()
+        y_local, _ = causal_conv1d(x=x_local, weight=w_local, activation='swish', backend='triton', cp_context=cp_ctx)
+        y_local.backward(dy_local)
+
+        y_ref_local = shard_tensor(y_ref.detach(), rank=local_rank, world_size=sub_size, layout=layout)
+        dx_ref_local = shard_tensor(x_ref.grad.detach(), rank=local_rank, world_size=sub_size, layout=layout)
+        assert_close(f'{layout}-y', y_ref_local, y_local.detach(), ratio=1e-3)
+        assert_close(f'{layout}-dx', dx_ref_local, x_local.grad, ratio=1e-3)
+
+
+def test_causal_conv1d_cp4_subgroup_p2p(run_distributed) -> None:
+    if device not in ('cuda', 'npu') or device_torch_lib.device_count() < 4:
+        pytest.skip('Requires 4 CUDA, ROCm, or Ascend devices')
+    run_distributed(worker=_run_subgroup_p2p, world_size=4)

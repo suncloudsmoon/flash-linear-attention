@@ -8,7 +8,13 @@
 import torch
 import torch.distributed as dist
 
-from fla.ops.cp import FLACPContext, all_gather_into_tensor, conv_cp_send_recv_bwd, conv_cp_send_recv_fwd
+from fla.ops.cp import (
+    FLACPContext,
+    conv_cp_send_recv_bwd,
+    conv_cp_send_recv_fwd,
+    conv_cp_zigzag_send_recv_bwd,
+    conv_cp_zigzag_send_recv_fwd,
+)
 from fla.ops.utils import prepare_chunk_indices
 
 
@@ -58,8 +64,6 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
         D = weight.shape[0]
         initial_state = None
         if context.layout == 'zigzag':
-            world_size = dist.get_world_size(group)
-            rank = dist.get_rank(group)
             part_len = context.part_len
             assert part_len >= W - 1, (
                 f"zigzag CP requires part_len ({part_len}) >= conv1d_kernel_size - 1 ({W - 1}); "
@@ -67,19 +71,16 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
             )
             assert x.dim() == 3 and x.shape[0] == 1, f"CP requires [1, T, D], got {x.shape}"
             x_2d = x.squeeze(0)  # [T, D]
-            # last W-1 tokens of each chain part (front, back)
-            tails = torch.stack([x_2d[part_len - (W - 1): part_len], x_2d[-(W - 1):]])
-            gathered, _ = all_gather_into_tensor(tails, group=group)
-            # chain order: front parts of ranks 0..W-1, then back parts of ranks W-1..0
-            slots = torch.cat([gathered[:, 0], gathered[:, 1].flip(0)])
+            front_tail = x_2d[part_len - (W - 1): part_len]
+            back_tail = x_2d[-(W - 1):]
+            front_head, back_head = conv_cp_zigzag_send_recv_fwd(front_tail, back_tail, group)
             N = len(cu_seqlens) - 1
             initial_state = torch.zeros(N, D, W, device=x.device, dtype=x.dtype)
-            for part, row in enumerate((0, context.front_num_seqs)):
+            for part, row, head in ((0, 0, front_head), (1, context.front_num_seqs, back_head)):
                 if not context.is_first_by_part[part]:
                     valid_len = min(W - 1, context.pre_num_conv_tokens_by_part[part])
                     if valid_len > 0:
-                        chain_pos = rank if part == 0 else 2 * world_size - 1 - rank
-                        initial_state[row, :, -valid_len:] = slots[chain_pos - 1][-valid_len:].T
+                        initial_state[row, :, -valid_len:] = head[-valid_len:].T
             return initial_state
         if not context.is_first_rank:
             # non-first rank needs initial_state
@@ -130,24 +131,20 @@ class CausalConv1dFunctionCP(torch.autograd.Function):
 
         D = dx.shape[-1]
         if cp_context.layout == 'zigzag':
-            world_size = dist.get_world_size(group)
             rank = dist.get_rank(group)
             part_len = cp_context.part_len
             # dh0 rows for chain-first parts stay zero: their forward initial_state was zeros
-            d_initial_state = torch.zeros(2, W - 1, D, device=dx.device, dtype=dx.dtype)
-            for part, row in enumerate((0, cp_context.front_num_seqs)):
+            d_front_head = torch.zeros(W - 1, D, device=dx.device, dtype=dx.dtype)
+            d_back_head = torch.zeros(W - 1, D, device=dx.device, dtype=dx.dtype)
+            for part, row, buf in ((0, 0, d_front_head), (1, cp_context.front_num_seqs, d_back_head)):
                 if not cp_context.is_first_by_part[part]:
                     valid_len = min(W - 1, cp_context.pre_num_conv_tokens_by_part[part])
                     if valid_len > 0:
-                        d_initial_state[part, -valid_len:] = dh0[row, :, -valid_len:].T
-            gathered, _ = all_gather_into_tensor(d_initial_state, group=group)
-            # chain order: front parts of ranks 0..W-1, then back parts of ranks W-1..0
-            slots = torch.cat([gathered[:, 0], gathered[:, 1].flip(0)])
-            # the front part's chain successor is the next rank's front or own back part
-            dx[0, part_len - (W - 1): part_len, :].add_(slots[rank + 1])
-            # the back part's successor exists unless it is chain-last (rank 0)
+                        buf[-valid_len:] = dh0[row, :, -valid_len:].T
+            d_front_tail, d_back_tail = conv_cp_zigzag_send_recv_bwd(d_front_head, d_back_head, group)
+            dx[0, part_len - (W - 1): part_len, :].add_(d_front_tail)
             if rank > 0:
-                dx[0, -(W - 1):, :].add_(slots[2 * world_size - rank])
+                dx[0, -(W - 1):, :].add_(d_back_tail)
             return
         # dh0: [N, D, W] or None
         # We only care about the first sequence's initial_state gradient
