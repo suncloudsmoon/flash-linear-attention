@@ -314,10 +314,12 @@ def chunk_gated_delta_rule_bwd_kernel_wy_dqkg(
         p_dq = dq + o_t[:, None] * (HV * K) + o_k[None, :]
         tl.store(p_dq, b_dq.to(p_dq.dtype.element_ty), mask=m_tk)
 
-        b_dk = tl.dot(tl.trans(b_ds), b_q.to(b_k.dtype), b_dk, input_precision=DOT_PRECISION)
+        # b_ds and b_dA enter every dot untransposed, so each keeps one shared-memory copy: four 64x64 copies
+        # (two of them transposes) need 64 KB, the whole of a T4's shared memory
+        b_dk += tl.trans(tl.dot(tl.trans(b_q.to(b_k.dtype)), b_ds, input_precision=DOT_PRECISION))
         b_dkb = tl.dot(b_dA, b_k, input_precision=DOT_PRECISION)
         b_kb = (b_k * b_beta[:, None]).to(b_dA.dtype)
-        b_dk = tl.dot(tl.trans(b_dA), b_kb, b_dk, input_precision=DOT_PRECISION)
+        b_dk += tl.trans(tl.dot(tl.trans(b_kb), b_dA, input_precision=DOT_PRECISION))
 
         if USE_G:
             b_dkb -= b_dkgb * b_g_exp[:, None]
